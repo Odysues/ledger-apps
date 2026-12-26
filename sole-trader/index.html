@@ -247,8 +247,8 @@
   .linkbtn{background:none; border:none; color:var(--accent); font:inherit; font-size:13.5px; font-weight:600; cursor:pointer; padding:4px 2px;}
   .row .selbox{width:20px; height:20px; flex:none; accent-color:var(--accent); pointer-events:none;}
   .row.picked{border-color:var(--accent); background:color-mix(in srgb, var(--accent) 8%, var(--surface));}
-  .selbar{position:sticky; bottom:calc(76px + var(--safe-b)); z-index:15; display:flex; align-items:center; gap:10px; margin-top:12px; padding:10px 12px; background:var(--surface); border:1px solid var(--border); border-radius:12px; box-shadow:var(--shadow);}
-  .selbar .count{flex:1; font-size:13.5px; font-weight:600;}
+  .selbar{position:sticky; bottom:calc(76px + var(--safe-b)); z-index:15; display:flex; flex-wrap:wrap; align-items:center; gap:10px; margin-top:12px; padding:10px 12px; background:var(--surface); border:1px solid var(--border); border-radius:12px; box-shadow:var(--shadow);}
+  .selbar .count{flex:1 0 auto; font-size:13.5px; font-weight:600;}
   .selbar .btn{padding:9px 14px; width:auto;}
   @media (min-width:720px){ .selbar{bottom:12px;} }
   .batch-item{padding:14px; margin-bottom:12px;}
@@ -723,7 +723,7 @@ async function importBatch(pdfs, propertyId){
   openBatch(items, propertyId||null);
 }
 
-let batchItems=[], batchProperty=null, batchRemoved=[], batchNewestFirst=false;
+let batchItems=[], batchProperty=null, batchRemoved=[], batchNewestFirst=false, batchType=null;
 // Why a PDF in this batch looks like a copy of an earlier one in the same batch
 function batchDupReason(it, prev){
   const g=it.guess||{}, p=prev.guess||{};
@@ -746,7 +746,7 @@ function sortBatch(){
 }
 function openBatch(items, propertyId){
   batchProperty=propertyId;
-  batchItems=[]; batchRemoved=[];
+  batchItems=[]; batchRemoved=[]; batchType=null;
   items.forEach(it=>{
     const g=it.guess||{};
     const dups=findDuplicates({attachmentHash:it.attachmentHash, attachmentName:it.name, amount:g.amount, date:g.date, type:g.type}, null)
@@ -770,10 +770,25 @@ function syncBatchEdits(el){
       category:card.querySelector(".b-cat").value, desc:card.querySelector(".b-desc").value, vat:vatSel?parseFloat(vatSel.value):null};
   });
 }
+// Mark every PDF on the review screen as income or expense in one go
+function setBatchType(type){
+  batchType=type;
+  batchItems.forEach(it=>{
+    const g=it.guess||{}, v=it.v;
+    if(!v || v.type===type) return;
+    v.type=type;
+    v.category=g.type===type&&g.category ? g.category : defaultCategoryFor(type, batchProperty);
+  });
+}
 function discardBatch(){
   batchItems.concat(batchRemoved).forEach(it=>{ if(it.attachmentId) deleteAttachment(it.attachmentId); });
   batchItems=[]; batchRemoved=[];
   if(batchProperty) openPropertyDetail(batchProperty); else showTab(navReturn);
+}
+function defaultCategoryFor(type, propertyId){
+  const want=type==="income" ? (propertyId?"rental-income":"sales") : type==="expense" ? "other-expense" : null;
+  const cats=CATEGORIES.filter(c=>c.type===type);
+  return (cats.find(c=>c.id===want)||cats[0]||{}).id||null;
 }
 function batchCatOptions(type, selected){
   return CATEGORIES.filter(c=>c.type===type).map(c=>`<option value="${c.id}" ${c.id===selected?"selected":""}>${escHTML(c.label)}</option>`).join("");
@@ -797,12 +812,22 @@ function renderBatch(){
   const el=document.getElementById("view-batch");
   const hasDrawings=CATEGORIES.some(c=>c.type==="drawings");
   const count=()=>batchItems.filter(it=>it.include).length;
+  const typeOf=it=>(it.v&&it.v.type)||(it.guess&&it.guess.type)||"expense";
+  const allType=type=>batchItems.length>0 && batchItems.every(it=>typeOf(it)===type);
   el.innerHTML=`
     <div class="pagehead"><div><div class="eyebrow">${batchItems.length+batchRemoved.length} PDFs read</div><h2>Review PDFs</h2></div></div>
     <p class="note" style="margin:-8px 0 12px;">${batchItems.length?"Sorted by date. Check the details for each one and untick any you don't want.":"These all look like duplicates, so there's nothing new to add. If any are different bills, tap Keep them anyway."}</p>
     ${batchRemoved.length?`<div class="dup-warn" style="margin-bottom:14px;"><b>Removed ${batchRemoved.length} duplicate${batchRemoved.length===1?"":"s"}:</b>
       <ul>${batchRemoved.map(it=>`<li>${escHTML(it.name)}: ${it.dups[0]}</li>`).join("")}</ul>
       <button class="btn btn-ghost" id="bRestore" style="margin-top:8px;">Keep them anyway</button></div>`:""}
+    <div ${batchItems.length?"":"hidden"}>
+      <div class="section-label">What are these?</div>
+      <div style="display:flex; gap:8px; margin-bottom:6px;">
+        <button class="chip ${allType("income")?"active":""}" data-all="income">All income</button>
+        <button class="chip ${allType("expense")?"active":""}" data-all="expense">All expenses</button>
+      </div>
+      <p class="note" style="margin:0 0 14px;">Invoices you sent to customers are income. Bills and receipts you paid are expenses.</p>
+    </div>
     <div style="display:${batchItems.length?"flex":"none"}; gap:8px; margin-bottom:14px;">
       <button class="chip ${batchNewestFirst?"":"active"}" data-sort="old">Oldest first</button>
       <button class="chip ${batchNewestFirst?"active":""}" data-sort="new">Newest first</button>
@@ -846,10 +871,16 @@ function renderBatch(){
   el.querySelectorAll(".batch-item").forEach(card=>{
     const it=batchItems[+card.dataset.i];
     card.querySelector(".b-inc").addEventListener("change",e=>{ it.include=e.target.checked; card.classList.toggle("off",!it.include); label(); });
-    card.querySelector(".b-type").addEventListener("change",e=>{ card.querySelector(".b-cat").innerHTML=batchCatOptions(e.target.value, it.guess&&it.guess.type===e.target.value?it.guess.category:null); });
+    card.querySelector(".b-type").addEventListener("change",e=>{ card.querySelector(".b-cat").innerHTML=batchCatOptions(e.target.value, it.guess&&it.guess.type===e.target.value&&it.guess.category?it.guess.category:defaultCategoryFor(e.target.value, batchProperty));
+      const types=[...el.querySelectorAll(".b-type")].map(x=>x.value);
+      el.querySelectorAll("[data-all]").forEach(b=>b.classList.toggle("active", types.every(t=>t===b.dataset.all))); });
     card.querySelector(".b-amount").addEventListener("input",e=>{ card.querySelector(".b-err").hidden=true; e.target.style.borderColor=""; });
   });
   el.querySelector("#bCancel").addEventListener("click",discardBatch);
+  el.querySelectorAll("[data-all]").forEach(b=>b.addEventListener("click",()=>{
+    syncBatchEdits(el);
+    setBatchType(b.dataset.all); renderBatch();
+  }));
   el.querySelectorAll("[data-sort]").forEach(b=>b.addEventListener("click",()=>{
     syncBatchEdits(el);
     batchNewestFirst=b.dataset.sort==="new";
@@ -858,7 +889,8 @@ function renderBatch(){
   const restoreBtn=el.querySelector("#bRestore");
   if(restoreBtn) restoreBtn.addEventListener("click",()=>{
     syncBatchEdits(el);
-    // Brought back unticked, with the duplicate warning showing
+    // Brought back unticked, with the duplicate warning showing, and matching any "All income / expenses" choice
+    batchRemoved.forEach(it=>{ if(batchType && it.guess && it.guess.type!==batchType) it.guess={...it.guess, type:batchType, category:defaultCategoryFor(batchType, batchProperty)}; });
     batchItems=batchItems.concat(batchRemoved); batchRemoved=[];
     sortBatch(); renderBatch();
   });
@@ -1479,6 +1511,15 @@ function deleteTransactions(ids){
   TRANSACTIONS=TRANSACTIONS.filter(t=>!ids.has(t.id));
   saveTransactions();
 }
+function changeTransactionsType(ids, type){
+  let n=0;
+  TRANSACTIONS.forEach(t=>{
+    if(!ids.has(t.id) || t.type===type) return;
+    t.type=type; t.category=defaultCategoryFor(type, t.propertyId); n++;
+  });
+  if(n) saveTransactions();
+  return n;
+}
 function renderLedger(){
   const el=document.getElementById("view-ledger");
   el.innerHTML=`
@@ -1509,6 +1550,8 @@ function renderLedger(){
     <div class="selbar" id="lSelBar" hidden>
       <span class="count" id="lSelCount"></span>
       <button class="btn btn-ghost" id="lSelAll"></button>
+      <button class="btn btn-ghost" data-to="income"></button>
+      <button class="btn btn-ghost" data-to="expense"></button>
       <button class="btn btn-danger" id="lSelDel"></button>
     </div>
     <div class="invoice-sheet print-sheet" id="lPrintSheet"></div>
@@ -1558,6 +1601,7 @@ function renderLedger(){
         if(ledgerSel.has(id)) ledgerSel.delete(id); else ledgerSel.add(id);
         row.classList.toggle("picked", ledgerSel.has(id));
         row.querySelector(".selbox").checked=ledgerSel.has(id);
+        delArmed=false; typeArmed=null;
         updateSelBar();
       }));
       else wireTxRows(box);
@@ -1584,7 +1628,7 @@ function renderLedger(){
     `;
   }
 
-  let delArmed=false;
+  let delArmed=false, typeArmed=null;
   function updateSelBar(){
     const list=filteredList();
     const selBtn=el.querySelector("#lSelBtn");
@@ -1599,20 +1643,36 @@ function renderLedger(){
     const n=ledgerSel.size;
     el.querySelector("#lSelCount").textContent=n+" selected";
     el.querySelector("#lSelAll").textContent=n===list.length&&n?"Clear":"Select all";
+    // Offer only the changes that would do something; a second tap confirms
+    el.querySelectorAll("[data-to]").forEach(b=>{
+      const to=b.dataset.to, m=list.filter(t=>ledgerSel.has(t.id)&&t.type!==to).length;
+      if(!m && typeArmed===to) typeArmed=null;
+      b.hidden=!m;
+      b.textContent=typeArmed===to?`Tap again to change ${m}`:to==="income"?"Make income":"Make expense";
+    });
     const del=el.querySelector("#lSelDel");
     if(!n) delArmed=false;
     del.disabled=!n;
     del.innerHTML=delArmed?`Tap again to delete ${n}`:`${ICONS.trash} Delete${n?" "+n:""}`;
   }
-  el.querySelector("#lSelBtn").addEventListener("click",()=>{ ledgerSel=ledgerSel?null:new Set(); delArmed=false; renderList(); });
+  el.querySelector("#lSelBtn").addEventListener("click",()=>{ ledgerSel=ledgerSel?null:new Set(); delArmed=false; typeArmed=null; renderList(); });
   el.querySelector("#lSelAll").addEventListener("click",()=>{
     const list=filteredList();
     ledgerSel = ledgerSel.size===list.length ? new Set() : new Set(list.map(t=>t.id));
-    delArmed=false; renderList();
+    delArmed=false; typeArmed=null; renderList();
   });
+  el.querySelectorAll("[data-to]").forEach(b=>b.addEventListener("click",()=>{
+    if(!ledgerSel||!ledgerSel.size) return;
+    const to=b.dataset.to;
+    if(typeArmed!==to){ typeArmed=to; delArmed=false; updateSelBar(); return; }
+    const n=changeTransactionsType(ledgerSel, to);
+    ledgerSel=null; typeArmed=null;
+    renderLedger();
+    showToast(`Changed ${n} transaction${n===1?"":"s"} to ${to==="income"?"income":"expenses"}`);
+  }));
   el.querySelector("#lSelDel").addEventListener("click",()=>{
     if(!ledgerSel||!ledgerSel.size) return;
-    if(!delArmed){ delArmed=true; updateSelBar(); return; }
+    if(!delArmed){ delArmed=true; typeArmed=null; updateSelBar(); return; }
     const n=ledgerSel.size;
     deleteTransactions(ledgerSel);
     ledgerSel=null; delArmed=false;
