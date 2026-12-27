@@ -617,6 +617,7 @@ function parseInvoiceLines(lines){
   // Invoice number
   let numMatch=null;
   for(const l of lines){ numMatch=l.match(/\b(invoice|receipt|order|inv)[ \t]*(no\.?|number|#|ref\w*)[ \t]*[:#.]?[ \t]*([A-Z]{0,5}[-\/]?\d[A-Z0-9\-\/]*)/i); if(numMatch) break; }
+  if(!numMatch) for(const l of lines){ const m=l.match(/\binvoice\s*:\s*([A-Z]{0,5}[-\/]?\d[A-Z0-9\-\/]*)/i); if(m && !dateIn(m[1])){ numMatch=[,,,m[1]]; break; } }
   const invoiceNo=numMatch?numMatch[3]:"";
 
   // Who is it from, and is it one of yours?
@@ -624,7 +625,9 @@ function parseInvoiceLines(lines){
   const billIdx=lines.findIndex(l=>/\b(bill(ed)?\s*to|invoice\s*to|sold\s*to|customer)\b/i.test(l));
   const header=(billIdx>0?lines.slice(0,billIdx):lines.slice(0,8)).join(" ").toLowerCase();
   const myNames=[SETTINGS.tradingName,SETTINGS.yourName].filter(n=>n && n.trim().length>=3).map(n=>n.toLowerCase());
-  const isMine=myNames.some(n=>header.includes(n));
+  // Also yours if the money is to be paid into an account in your name (middle names allowed)
+  const payee=lines.filter(l=>/\b(a\/c|account)\s*(holder\s*)?name\b|\bpayable\s*to\b/i.test(l)).join(" ").toLowerCase().split(/[^a-z0-9']+/);
+  const isMine=myNames.some(n=>header.includes(n) || n.split(/\s+/).every(w=>payee.includes(w)));
   let vendor="";
   if(isMine && billIdx>=0){
     const after=lines[billIdx].replace(/.*\b(bill(ed)?\s*to|invoice\s*to|sold\s*to|customer)\b\s*:?\s*/i,"").trim();
@@ -632,7 +635,7 @@ function parseInvoiceLines(lines){
   } else {
     vendor=lines.slice(0,12).find(l=>l.length>=3 && !skipRe.test(l) && !totalRe.test(l) && !myNames.some(n=>l.toLowerCase().includes(n)))||"";
   }
-  vendor=vendor.slice(0,60);
+  vendor=vendor.replace(/\s+(invoice\s*|issue\s*)?date\s*:.*$/i,"").slice(0,60);
 
   let category=null;
   const type=isMine?"income":"expense";
@@ -644,7 +647,109 @@ function parseInvoiceLines(lines){
 
 async function extractInvoiceDataFromPDF(file){
   if(!window.pdfjsLib) return {amount:null, date:null, vendor:"", failed:true};
-  return parseInvoiceLines(await pdfTextLines(file));
+  const g=parseInvoiceLines(await pdfTextLines(file));
+  checkFileNameDate(g, file);
+  // Same name as invoices you've already marked as income: treat it as income too
+  if(g.type==="expense" && g.vendor){
+    const before=TRANSACTIONS.filter(t=>(t.description||"").toLowerCase().startsWith(g.vendor.toLowerCase()));
+    if(before.length && before.every(t=>t.type==="income")){ g.type="income"; g.category=before[before.length-1].category; }
+  }
+  return g;
+}
+function fileNameDate(name){ return dateIn(String(name||"").replace(/\.pdf$/i,"").replace(/_/g,"-")); }
+function daysApart(a,b){ return Math.abs(new Date(a)-new Date(b))/864e5; }
+// Invoices often get reused with the wrong month typed inside. If the file name gives a clearly different date,
+// use the latest one that isn't after the file was saved, and remember both so the review screen can ask.
+function checkFileNameDate(g, file){
+  const nd=fileNameDate(file.name);
+  if(!nd) return;
+  const saved=new Date(Math.min(file.lastModified||Date.now(), Date.now())); saved.setDate(saved.getDate()+3);
+  if(nd>toISO(saved)) return;
+  if(!g.date){ g.date=nd; return; }
+  if(daysApart(nd,g.date)<=14) return;
+  g.pdfDate=g.date; g.nameDate=nd;
+  if(nd>g.date || g.date>toISO(saved)) g.date=nd;
+}
+/* Repeat invoices: the same work week invoiced twice. Weeks overlapping isn't enough on its own (a mistyped month
+   can land on another real invoice's week), so the customer and the total have to match as well. */
+function isWeekRepeat(a, b){
+  const who=t=>(String(t.description||"").toLowerCase().match(/[a-z0-9]+/)||[""])[0];
+  return a.type==="income" && b.type==="income" && !!a.attachmentName && !!b.attachmentName && !a.propertyId && !b.propertyId
+    && !a.notDup && !b.notDup && a.amount>0 && Math.abs(a.amount-b.amount)<0.005 && !!a.date && !!b.date && daysApart(a.date,b.date)<7
+    && !!who(a) && who(a)===who(b);
+}
+// Latest version first: later date, then higher invoice number / file name date
+function newestFirst(a, b){ return (b.date||"").localeCompare(a.date||"") || String(b.attachmentName||"").localeCompare(String(a.attachmentName||""), undefined, {numeric:true}); }
+const REMOVED_KEY="sole_removed_repeats_v1";
+let REMOVED_REPEATS=loadJSON(REMOVED_KEY, []);
+function saveRemovedRepeats(){ saveJSON(REMOVED_KEY, REMOVED_REPEATS); }
+// Deletes repeats and keeps the latest one. Unless the person has just changed something here (force), a device that syncs
+// waits until it's up to date: the last device to save wins, so an out-of-date one mustn't save by itself.
+function removeRepeats(force){
+  const neverSynced=!loadJSON(SYNCED_UID_KEY,null);
+  if(!force && !(cloudStatus==="synced" || (neverSynced && (cloudStatus==="local-only"||cloudStatus==="signed-out")))) return 0;
+  const kept=[], gone=[];
+  TRANSACTIONS.slice().sort(newestFirst).forEach(t=>{
+    const k=kept.find(x=>isWeekRepeat(x,t));
+    if(k) gone.push({t, keptName:k.attachmentName}); else kept.push(t);
+  });
+  if(!gone.length) return 0;
+  const ids=new Set(gone.map(x=>x.t.id));
+  REMOVED_REPEATS=REMOVED_REPEATS.filter(x=>!ids.has(x.t.id)).concat(gone); saveRemovedRepeats();
+  TRANSACTIONS=TRANSACTIONS.filter(t=>!ids.has(t.id));
+  saveTransactions();
+  return gone.length;
+}
+function removeRepeatsWhenIdle(){
+  const v=document.querySelector(".view.active");
+  if(v && ROOT_VIEWS.includes(v.id.replace("view-","")) && removeRepeats(false)) showTab(currentTab);
+}
+function repeatsHTML(){
+  const n=REMOVED_REPEATS.length;
+  if(!n) return "";
+  return `<div class="dup-warn" style="margin-bottom:16px;"><b>Deleted ${n} repeat invoice${n===1?"":"s"}</b>
+    <div style="margin:4px 0 10px;">Same customer, same week and same total as one that was kept.</div>
+    ${REMOVED_REPEATS.map(x=>`<div style="padding:8px 0; border-top:1px solid var(--border); overflow-wrap:anywhere;">${escHTML(x.t.attachmentName)} (${money(x.t.amount)}, ${fmtDate(x.t.date)})<br>Kept: ${escHTML(x.keptName)}
+      <div style="margin-top:6px;"><button class="chip" data-putback="${escAttr(x.t.id)}">Put it back</button></div></div>`).join("")}
+    <button class="btn btn-ghost btn-block" id="repeatsOk" style="margin-top:8px;">OK, delete for good</button></div>`;
+}
+function wireRepeats(el, rerender){
+  el.querySelectorAll("[data-putback]").forEach(b=>b.addEventListener("click",()=>{
+    const x=REMOVED_REPEATS.find(y=>y.t.id===b.dataset.putback); if(!x) return;
+    REMOVED_REPEATS=REMOVED_REPEATS.filter(y=>y!==x); saveRemovedRepeats();
+    if(!TRANSACTIONS.some(t=>t.id===x.t.id)) TRANSACTIONS.push({...x.t, notDup:true});
+    saveTransactions(); rerender(); showToast("Invoice put back");
+  }));
+  const ok=el.querySelector("#repeatsOk");
+  if(ok) ok.addEventListener("click",()=>{
+    REMOVED_REPEATS.forEach(x=>{ if(x.t.attachmentId && !TRANSACTIONS.some(t=>t.attachmentId===x.t.attachmentId)) deleteAttachment(x.t.attachmentId); });
+    REMOVED_REPEATS=[]; saveRemovedRepeats(); rerender();
+  });
+}
+// Transactions already in the ledger whose date disagrees with the date in their PDF's file name
+function dateSuspects(){
+  const today=toISO(new Date());
+  return TRANSACTIONS.map(t=>({t, nd:t.attachmentName&&!t.dateOk?fileNameDate(t.attachmentName):null}))
+    .filter(x=>x.nd && x.nd<=today && x.t.date && daysApart(x.nd,x.t.date)>14);
+}
+function dateFixHTML(){
+  const list=dateSuspects();
+  if(!list.length) return "";
+  return `<div class="dup-warn" id="dateFix" style="margin-bottom:16px;"><b>Check ${list.length} date${list.length===1?"":"s"}</b>
+    <div style="margin:4px 0 10px;">The date in the ledger doesn't match the date in the file name.</div>
+    ${list.map(x=>`<div style="padding:8px 0; border-top:1px solid var(--border);"><div style="overflow-wrap:anywhere;">${escHTML(x.t.attachmentName)} (${money(x.t.amount)})</div>
+      <div style="display:flex; flex-wrap:wrap; gap:8px; margin-top:6px;"><button class="chip" data-fixdate="${escAttr(x.t.id)}" data-use="${x.nd}">Change to ${fmtDate(x.nd)}</button><button class="chip" data-fixdate="${escAttr(x.t.id)}">Keep ${fmtDate(x.t.date)}</button></div></div>`).join("")}
+    ${list.length>1?`<button class="btn btn-ghost btn-block" id="dateFixAll" style="margin-top:8px;">Change all ${list.length} to the file name dates</button>`:""}</div>`;
+}
+function wireDateFix(el, rerender){
+  const done=msg=>{ saveTransactions(); removeRepeats(true); rerender(); showToast(msg); };
+  el.querySelectorAll("[data-fixdate]").forEach(b=>b.addEventListener("click",()=>{
+    const t=TRANSACTIONS.find(x=>x.id===b.dataset.fixdate); if(!t) return;
+    if(b.dataset.use) t.date=b.dataset.use;
+    t.dateOk=true; done(b.dataset.use?"Date changed to "+fmtDate(t.date):"Date kept");
+  }));
+  const all=el.querySelector("#dateFixAll");
+  if(all) all.addEventListener("click",()=>{ const l=dateSuspects(); l.forEach(x=>{ x.t.date=x.nd; x.t.dateOk=true; }); done(`Changed ${l.length} dates`); });
 }
 
 /* =========================================================
@@ -731,8 +836,10 @@ function batchDupReason(it, prev){
   const low=s=>String(s||"").trim().toLowerCase();
   if(it.attachmentHash && prev.attachmentHash===it.attachmentHash) return "it's the same file";
   if(low(it.name) && low(it.name)===low(prev.name)) return "it has the same file name";
-  if(g.invoiceNo && low(g.invoiceNo)===low(p.invoiceNo) && (same(g.amount,p.amount) || (low(g.vendor) && low(g.vendor)===low(p.vendor)))) return "it has the same invoice number";
+  if(g.invoiceNo && low(g.invoiceNo)===low(p.invoiceNo) && (same(g.amount,p.amount) || ((g.amount==null||p.amount==null) && low(g.vendor) && low(g.vendor)===low(p.vendor)))) return "it has the same invoice number";
   if(same(g.amount,p.amount) && g.date && g.date===p.date && low(g.vendor) && low(g.vendor)===low(p.vendor)) return "same supplier, amount and date";
+  const asTx=(x,y)=>({type:x.type, amount:x.amount, date:x.date, description:x.vendor, attachmentName:y.name, propertyId:batchProperty});
+  if(isWeekRepeat(asTx(g,it), asTx(p,prev))) return "same customer, same week and same total";
   return null;
 }
 function batchDate(it){ return (it.v&&it.v.date) || (it.guess&&it.guess.date) || ""; }
@@ -747,9 +854,11 @@ function sortBatch(){
 function openBatch(items, propertyId){
   batchProperty=propertyId;
   batchItems=[]; batchRemoved=[]; batchType=null;
+  // Latest version first, so that's the one kept when two are the same invoice
+  items=items.slice().sort((a,b)=>newestFirst({date:(a.guess||{}).date, attachmentName:a.name}, {date:(b.guess||{}).date, attachmentName:b.name}));
   items.forEach(it=>{
     const g=it.guess||{};
-    const dups=findDuplicates({attachmentHash:it.attachmentHash, attachmentName:it.name, amount:g.amount, date:g.date, type:g.type}, null)
+    const dups=findDuplicates({attachmentHash:it.attachmentHash, attachmentName:it.name, amount:g.amount, date:g.date, type:g.type, description:g.vendor, propertyId}, null)
       .map(d=>`already in your ledger: ${escHTML(d.t.description||"Transaction")} (${money(d.t.amount)}, ${fmtDate(d.t.date)}), ${d.reason}`);
     for(const prev of batchItems){
       const r=batchDupReason(it, prev);
@@ -842,6 +951,8 @@ function renderBatch(){
           <input type="checkbox" class="b-inc" ${it.include?"checked":""} aria-label="Include ${escAttr(it.name)}">
           <div style="min-width:0;"><div class="batch-name">${ICONS.paperclip}${escHTML(it.name)}</div><div class="batch-sum">${batchSummary(g0, g0.notSaved)}</div></div>
         </label>
+        ${g0.nameDate?`<div class="dup-warn" style="margin-bottom:10px;"><b>Check the date.</b> The PDF says ${fmtDate(g0.pdfDate)} but the file name says ${fmtDate(g0.nameDate)}.
+          <div style="display:flex; flex-wrap:wrap; gap:8px; margin-top:8px;">${[g0.nameDate,g0.pdfDate].map(d=>`<button type="button" class="chip ${g.date===d?"active":""}" data-pick="${d}">Use ${fmtDate(d)}</button>`).join("")}</div></div>`:""}
         ${it.dups.length?`<div class="dup-warn" style="margin-bottom:10px;"><b>Possible duplicate:</b><ul>${it.dups.slice(0,3).map(d=>`<li>${d}</li>`).join("")}</ul></div>`:""}
         <div class="field-row">
           <div class="field"><label>Type</label><select class="b-type">
@@ -874,6 +985,10 @@ function renderBatch(){
     card.querySelector(".b-type").addEventListener("change",e=>{ card.querySelector(".b-cat").innerHTML=batchCatOptions(e.target.value, it.guess&&it.guess.type===e.target.value&&it.guess.category?it.guess.category:defaultCategoryFor(e.target.value, batchProperty));
       const types=[...el.querySelectorAll(".b-type")].map(x=>x.value);
       el.querySelectorAll("[data-all]").forEach(b=>b.classList.toggle("active", types.every(t=>t===b.dataset.all))); });
+    const picks=card.querySelectorAll("[data-pick]"), dateIn2=card.querySelector(".b-date");
+    const markPick=()=>picks.forEach(b=>b.classList.toggle("active", b.dataset.pick===dateIn2.value));
+    picks.forEach(b=>b.addEventListener("click",()=>{ dateIn2.value=b.dataset.pick; markPick(); }));
+    dateIn2.addEventListener("input",markPick);
     card.querySelector(".b-amount").addEventListener("input",e=>{ card.querySelector(".b-err").hidden=true; e.target.style.borderColor=""; });
   });
   el.querySelector("#bCancel").addEventListener("click",discardBatch);
@@ -907,14 +1022,14 @@ function renderBatch(){
       const vatSel=card.querySelector(".b-vat");
       toAdd.push({id:uid("tx"), type, amount, date:card.querySelector(".b-date").value||toISO(new Date()), category:card.querySelector(".b-cat").value,
         description:card.querySelector(".b-desc").value.trim(), vatRate:(vatSel&&type!=="drawings")?parseFloat(vatSel.value):0,
-        propertyId:batchProperty, attachmentId:it.attachmentId, attachmentName:it.attachmentId?it.name:null, attachmentHash:it.attachmentHash||null});
+        propertyId:batchProperty, attachmentId:it.attachmentId, attachmentName:it.attachmentId?it.name:null, attachmentHash:it.attachmentHash||null, dateOk:true, notDup:it.dups.length>0});
     });
     if(firstBad){ firstBad.scrollIntoView({block:"center", behavior:"smooth"}); firstBad.focus(); showToast("Some ticked PDFs still need an amount", true); return; }
     if(!toAdd.length) return;
     batchItems.concat(batchRemoved).forEach(it=>{ if(!it.include && it.attachmentId) deleteAttachment(it.attachmentId); });
     toAdd.forEach(t=>TRANSACTIONS.push(t));
     batchItems=[]; batchRemoved=[];
-    saveTransactions();
+    saveTransactions(); removeRepeats(true);
     if(batchProperty) openPropertyDetail(batchProperty);
     else { ledgerFilter="all"; ledgerSearch=""; ledgerFrom=""; ledgerTo=""; showTab("ledger"); }
     showToast("Added "+toAdd.length+" transaction"+(toAdd.length===1?"":"s"));
@@ -1028,7 +1143,7 @@ function initCloudSync(){
     fbUser=user;
     if(fbUnsub){ fbUnsub(); fbUnsub=null; }
     cloudDoc=null;
-    if(!user){ cloudStatus="signed-out"; renderSettingsSyncStatus(); refreshDashboardIfShown(); return; }
+    if(!user){ cloudStatus="signed-out"; renderSettingsSyncStatus(); refreshDashboardIfShown(); removeRepeatsWhenIdle(); return; }
     authError="";
     cloudStatus="connecting"; renderSettingsSyncStatus(); refreshDashboardIfShown();
     const ref=firebase.firestore().collection("users").doc(user.uid).collection("ledgers").doc(SYNC_DOC);
@@ -1061,7 +1176,7 @@ function initCloudSync(){
         pushCloudState(); // this device has newer changes, e.g. made while offline
         return;
       }
-      cloudStatus="synced"; renderSettingsSyncStatus();
+      cloudStatus="synced"; renderSettingsSyncStatus(); removeRepeatsWhenIdle();
     }, err=>{ cloudStatus="error"; authError=err&&err.code==="permission-denied"?"The online database refused access. Check the Firestore security rules.":""; renderSettingsSyncStatus(); });
   });
   addEventListener("online",()=>{ if(cloudDoc && localUpdatedAt>lastAppliedAt) pushCloudState(); });
@@ -1357,6 +1472,7 @@ function renderTopbar(){
 ========================================================= */
 let dashMonthOffset=0;
 function renderDashboard(){
+  removeRepeats(false);
   const el=document.getElementById("view-dashboard");
   const base=addMonths(new Date(), dashMonthOffset);
   const mStart=startOfMonth(base), mEnd=startOfMonth(addMonths(base,1));
@@ -1373,7 +1489,7 @@ function renderDashboard(){
   const certAlerts=CERTIFICATES.filter(c=>certStatus(c)!=="valid");
   const rentDue=rentRollRows().filter(r=>r.status==="due"||r.status==="partial");
 
-  const recent=TRANSACTIONS.slice().sort((a,b)=> b.date<a.date?-1:b.date>a.date?1:0).slice(0,6);
+  const recent=monthTx.slice().sort((a,b)=> b.date<a.date?-1:b.date>a.date?1:0);
 
   el.innerHTML=`
     <div class="pagehead">
@@ -1406,7 +1522,9 @@ function renderDashboard(){
       ${ICONS.chev}
     </div>`:""}
     ${syncBannerHTML()}
-    <div class="section-label">Recent Activity</div>
+    ${repeatsHTML()}
+    ${dateFixHTML()}
+    <div class="section-label">Transactions in ${monthLabel(base)}</div>
     <div id="dRecent"></div>
     ${TRANSACTIONS.length>recent.length?`<button class="btn btn-ghost btn-block" id="dViewAll" style="margin-bottom:10px;">View all ${TRANSACTIONS.length} transactions</button>`:""}
     <div style="display:flex; gap:10px; margin-top:6px;">
@@ -1431,11 +1549,12 @@ function renderDashboard(){
   if(viewAll) viewAll.addEventListener("click",()=>{ ledgerFilter="all"; ledgerSearch=""; ledgerFrom=""; ledgerTo=""; showTab("ledger"); });
   el.querySelector("#dScanBtn").addEventListener("click",()=>pickReceipt());
 
+  wireRepeats(el, renderDashboard); wireDateFix(el, renderDashboard);
   const rec=el.querySelector("#dRecent");
   if(recent.length===0){
-    rec.innerHTML=`<div class="empty">No transactions yet.</div>`;
+    rec.innerHTML=`<div class="empty">${TRANSACTIONS.length?"No transactions in "+monthLabel(base)+".":"No transactions yet."}</div>`;
   } else {
-    rec.innerHTML=recent.map(txRowHTML).join("");
+    rec.innerHTML=recent.map(t=>txRowHTML(t)).join("");
     wireTxRows(rec);
   }
 }
@@ -1457,6 +1576,7 @@ function findDuplicates(c, excludeId){
     if(c.attachmentHash && t.attachmentHash && t.attachmentHash===c.attachmentHash) reason="the same PDF was already added";
     else if(c.attachmentName && t.attachmentName && t.attachmentName.toLowerCase()===c.attachmentName.toLowerCase()) reason="a PDF with the same file name was already added";
     else if(c.amount!=null && same(t.amount,c.amount) && t.date===c.date && (!c.type || t.type===c.type)) reason="same amount on the same date";
+    else if(isWeekRepeat(t,c)) reason="same customer, same week and same total";
     if(reason) out.push({t, reason});
   });
   return out;
@@ -1480,6 +1600,14 @@ function periodRanges(){
 }
 function periodChipsHTML(from,to){
   return periodRanges().map(r=>`<button class="chip ${r.from===(from||"")&&r.to===(to||"")?"active":""}" data-from="${r.from}" data-to="${r.to}">${r.label}</button>`).join("");
+}
+// Every month that has transactions, newest first
+function monthEndISO(ym){ const [y,m]=ym.split("-").map(Number); return toISO(new Date(y,m,0)); }
+function monthOptionsHTML(from,to){
+  const months=[...new Set(TRANSACTIONS.map(t=>(t.date||"").slice(0,7)).filter(Boolean))].sort().reverse();
+  const cur=from&&from.endsWith("-01")&&to===monthEndISO(from.slice(0,7))?from.slice(0,7):"";
+  if(cur && !months.includes(cur)) months.unshift(cur);
+  return `<option value="">Choose a month…</option>`+months.map(m=>`<option value="${m}" ${m===cur?"selected":""}>${monthLabel(new Date(+m.slice(0,4), +m.slice(5)-1, 1))}</option>`).join("");
 }
 function txRowHTML(t, sel){
   const c=catById(t.category);
@@ -1521,6 +1649,7 @@ function changeTransactionsType(ids, type){
   return n;
 }
 function renderLedger(){
+  removeRepeats(false);
   const el=document.getElementById("view-ledger");
   el.innerHTML=`
     <div class="pagehead">
@@ -1538,6 +1667,9 @@ function renderLedger(){
       <button class="chip" data-f="drawings">Drawings</button>
     </div>
     <div class="chiprow" id="lPeriod">${periodChipsHTML(ledgerFrom,ledgerTo)}</div>
+    <div class="field"><label for="lMonth">Month</label><select id="lMonth">${monthOptionsHTML(ledgerFrom,ledgerTo)}</select></div>
+    ${repeatsHTML()}
+    ${dateFixHTML()}
     <div class="stat-row two" id="lTotals"></div>
     <div class="section-label">Report</div>
     <div class="field-row">
@@ -1563,6 +1695,8 @@ function renderLedger(){
     c.classList.toggle("active", c.dataset.f===ledgerFilter);
     c.addEventListener("click",()=>{ ledgerFilter=c.dataset.f; renderLedger(); });
   });
+  wireRepeats(el, renderLedger); wireDateFix(el, renderLedger);
+  el.querySelector("#lMonth").addEventListener("change",e=>{ const m=e.target.value; ledgerFrom=m?m+"-01":""; ledgerTo=m?monthEndISO(m):""; renderLedger(); });
   el.querySelector("#lSearch").addEventListener("input",(e)=>{ ledgerSearch=e.target.value; renderList(); });
   el.querySelector("#lFrom").addEventListener("change",(e)=>{ ledgerFrom=e.target.value; renderLedger(); });
   el.querySelector("#lTo").addEventListener("change",(e)=>{ ledgerTo=e.target.value; renderLedger(); });
@@ -1703,6 +1837,7 @@ function scanSummaryCore(g){
   if(g.vat!=null) bits.push(`VAT <b class="tabular">${money(g.vat)}</b>${g.vatRate!=null?` (${g.vatRate}%)`:""}`);
   if(g.date) bits.push(`Dated <b>${fmtDate(g.date)}</b>`);
   if(g.invoiceNo) bits.push(`No. <b>${g.invoiceNo}</b>`);
+  if(g.nameDate) bits.push(`<b>Check the date:</b> the PDF says ${fmtDate(g.pdfDate)}, the file name says ${fmtDate(g.nameDate)}`);
   const who=g.type==="income"?`This looks like one of your own invoices${g.vendor?" to <b>"+g.vendor+"</b>":""}, so it's set as income.`:(g.vendor?`From <b>${g.vendor}</b>.`:"");
   if(g.amount==null) return `<div class="scan-card warn"><b>Couldn't find a total in this PDF.</b> ${bits.join(" · ")} ${who} Enter the amount below.</div>`;
   return `<div class="scan-card"><b>Read from the PDF:</b> ${bits.join(" · ")}. ${who} Check the details before saving.</div>`;
@@ -1718,7 +1853,7 @@ function renderTxForm(tx, presetPropertyId, pendingAttachment){
   let attachmentId = isEdit ? (tx.attachmentId||null) : (pendingAttachment?pendingAttachment.attachmentId:null);
   let attachmentName = isEdit ? (tx.attachmentName||null) : (pendingAttachment?pendingAttachment.attachmentName:null);
   let attachmentHash = isEdit ? (tx.attachmentHash||null) : (pendingAttachment?pendingAttachment.attachmentHash||null:null);
-  const pdfDups = (!isEdit && pendingAttachment) ? findDuplicates({attachmentHash, attachmentName, amount:guess.amount, date:guess.date, type:guess.type}, null) : [];
+  const pdfDups = (!isEdit && pendingAttachment) ? findDuplicates({attachmentHash, attachmentName, amount:guess.amount, date:guess.date, type:guess.type, description:guess.vendor, propertyId:presetPropertyId}, null) : [];
   let dupConfirmed=false;
   el.innerHTML=`
     <div class="formsheet">
@@ -1824,13 +1959,13 @@ function renderTxForm(tx, presetPropertyId, pendingAttachment){
     const propSel=el.querySelector("#fProperty");
     const propertyId=propSel ? (propSel.value||null) : null;
     if(!isEdit && !dupConfirmed){
-      const dups=findDuplicates({attachmentHash, attachmentName, amount, date, type:curType}, null);
+      const dups=findDuplicates({attachmentHash, attachmentName, amount, date, type:curType, description, propertyId}, null);
       if(dups.length){ dupConfirmed=true; showDupWarning(dups, false); return; }
     }
     if(isEdit){
-      Object.assign(tx, {type:curType, amount, date, category, description, vatRate, propertyId, attachmentId, attachmentName, attachmentHash});
+      Object.assign(tx, {dateOk:!!tx.dateOk||date!==tx.date, type:curType, amount, date, category, description, vatRate, propertyId, attachmentId, attachmentName, attachmentHash});
     } else {
-      TRANSACTIONS.push({id:uid("tx"), type:curType, amount, date, category, description, vatRate, propertyId, attachmentId, attachmentName, attachmentHash});
+      TRANSACTIONS.push({id:uid("tx"), dateOk:true, notDup:dupConfirmed, type:curType, amount, date, category, description, vatRate, propertyId, attachmentId, attachmentName, attachmentHash});
     }
     afterSave();
     showToast(isEdit?"Changes saved":"Transaction added: "+money(amount));
